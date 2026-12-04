@@ -812,6 +812,27 @@ func TestEmbedImageOnce(t *testing.T) {
 	}
 }
 
+func TestEmbedFontOnce(t *testing.T) {
+	defer tu.CaptureLogs().AssertNoLogs(t)
+
+	// Font used in several text boxes, embedded once
+	doc := htmlToModel(t, `
+	<style>p { font-family: weasyprint; font-size: 12px }</style>
+	<p>abc</p>
+	<p>def</p>
+	<p>ghi</p>
+  `)
+	fonts := map[*model.FontDict]bool{}
+	for _, page := range doc.Catalog.Pages.Flatten() {
+		for _, font := range page.Resources.Font {
+			fonts[font] = true
+		}
+	}
+	if len(fonts) != 1 {
+		t.Fatalf("expected 1 font, got %d", len(fonts))
+	}
+}
+
 func TestDocumentInfo(t *testing.T) {
 	// capt := testutils.CaptureLogs()
 	// defer capt.AssertNoLogs(t)
@@ -989,6 +1010,20 @@ func TestAnnotations(t *testing.T) {
 	}
 	if bytes.Contains(pdf, []byte("EmbeddedFiles")) {
 		t.Fatal("unexpected EmbeddedFiles")
+	}
+}
+
+func TestAnnotationsMissingFile(t *testing.T) {
+	defer tu.CaptureLogs().AssertNoLogs(t)
+
+	// Nothing to embed: no annotation
+	pdf := htmlToBytes(t, `
+      <title>Test document</title>
+      <meta charset="utf-8">
+      <a rel="attachment" href="data:,">An empty attachment</a>
+    `)
+	if bytes.Contains(pdf, []byte("FileAttachment")) {
+		t.Fatal("unexpected FileAttachment")
 	}
 }
 
