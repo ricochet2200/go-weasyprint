@@ -199,6 +199,13 @@ func (cp *outputPage) AddExternalLink(xMin, yMin, xMax, yMax fl, url string) {
 
 // Add file annotation on the current page
 func (cp *outputPage) AddFileAnnotation(xMin, yMin, xMax, yMax fl, fileID string) {
+	// riki-wiki patch: webrender adds the annotation for every
+	// <a rel="attachment"> link, even when fetching the file failed and
+	// nothing was embedded; upstream then wrote an annotation with a nil file
+	// specification and the PDF writer panicked. Leave such links out.
+	if cp.embeddedFiles[fileID] == nil {
+		return
+	}
 	rect := model.Rectangle{Llx: xMin, Lly: yMin, Urx: xMax, Ury: yMax}
 	an := model.AnnotationDict{
 		BaseAnnotation: model.BaseAnnotation{

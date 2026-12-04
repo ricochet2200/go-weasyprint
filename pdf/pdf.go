@@ -10,6 +10,7 @@ import (
 	"github.com/benoitkugler/webrender/backend"
 	"github.com/benoitkugler/webrender/text"
 	"github.com/benoitkugler/webrender/utils"
+	"github.com/go-text/typesetting/font"
 )
 
 var (
@@ -26,24 +27,47 @@ type fontContent struct {
 	isSupported bool
 }
 
+// fontKey identifies a font of the cache by value: the font file it comes
+// from and its description (family, style, weight, size, metrics).
+//
+// riki-wiki patch: upstream keyed the cache by the backend.Font interface
+// value, that is by pointer identity. webrender's go-text drawer allocates a
+// new backend.Font for every run of text, so every run embedded its own copy
+// of the font (a 37-page document came out at 455 MB). Both fields are
+// comparable structs, so equal fonts now share one entry.
+type fontKey struct {
+	origin text.FontOrigin
+	desc   backend.FontDescription
+}
+
+// newFontKey returns the cache key of font.
+func newFontKey(font backend.Font) fontKey {
+	return fontKey{origin: font.Origin(), desc: font.Description()}
+}
+
 type cache struct {
 	// global shared cache for image content
 	images map[int]*model.XObjectImage
 
-	// global shared cache for fonts
-	fonts map[backend.Font]pdfFont
+	// global shared cache for fonts, keyed by value (see fontKey)
+	fonts map[fontKey]pdfFont
 
 	// global shared cache for font files.
 	// The same face may be used at different sizes
 	// and we don't want to duplicate the font file
 	fontFiles map[text.FontOrigin]fontContent
+
+	// riki-wiki patch: parsed font files, for the glyph advance widths
+	// (see advanceWidth); nil when a file does not parse
+	faces map[text.FontOrigin]*font.Face
 }
 
 func newCache() cache {
 	return cache{
 		images:    make(map[int]*model.XObjectImage),
-		fonts:     make(map[backend.Font]pdfFont),
+		fonts:     make(map[fontKey]pdfFont),
 		fontFiles: make(map[text.FontOrigin]fontContent),
+		faces:     make(map[text.FontOrigin]*font.Face),
 	}
 }
 

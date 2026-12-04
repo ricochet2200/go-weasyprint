@@ -6,6 +6,7 @@ import (
 	"encoding/hex"
 	"fmt"
 	"log"
+	"math"
 	"sort"
 	"strings"
 
@@ -23,6 +24,10 @@ import (
 type pdfFont struct {
 	*backend.FontChars
 	*model.FontDict
+
+	// riki-wiki patch: the font this entry was first added with, read back by
+	// writeFonts now that the cache is keyed by value (see fontKey).
+	font backend.Font
 }
 
 func (g *group) SetTextPaint(op backend.PaintOp) {
@@ -52,7 +57,8 @@ func (g *group) DrawText(texts []backend.TextDrawing) {
 		g.stream.SetTextMatrix(mat.A, mat.B, mat.C, mat.D, mat.E, mat.F)
 
 		for _, run := range text.Runs {
-			pf := g.fonts[run.Font]
+			pf := g.fonts[newFontKey(run.Font)]
+			face := g.advanceFace(run.Font.Origin()) // riki-wiki patch, see advanceWidth
 			// do not use bitmap fonts
 			useFont := g.cache.fontFiles[run.Font.Origin()].isSupported
 
@@ -62,10 +68,18 @@ func (g *group) DrawText(texts []backend.TextDrawing) {
 
 			var out []contentstream.SpacedGlyph
 			for _, posGlyph := range run.Glyphs {
+				// riki-wiki patch: the font's /W entry for this glyph is its
+				// advance width (see writeFonts), not webrender's ink width,
+				// so shift the adjustment by the difference; where the glyph
+				// lands is unchanged.
+				after := posGlyph.Kerning
+				if ext, ok := pf.Extents[posGlyph.Glyph]; ok && face != nil {
+					after += advanceWidth(face, posGlyph.Glyph) - ext.Width
+				}
 				out = append(out, contentstream.SpacedGlyph{
 					SpaceSubtractedBefore: -int(posGlyph.Offset),
 					GID:                   posGlyph.Glyph,
-					SpaceSubtractedAfter:  posGlyph.Kerning,
+					SpaceSubtractedAfter:  after,
 				})
 
 				// PDF readers don't support colored bitmap glyphs
@@ -120,7 +134,8 @@ func (f pdfFont) newFontDescriptor(font backend.Font, content *model.FontFile) m
 // so caching is advised.
 func (g *group) AddFont(font backend.Font, content []byte) *backend.FontChars {
 	// check the cache
-	if ft, has := g.fonts[font]; has {
+	key := newFontKey(font)
+	if ft, has := g.fonts[key]; has {
 		return ft.FontChars
 	}
 	out := &backend.FontChars{
@@ -129,9 +144,10 @@ func (g *group) AddFont(font backend.Font, content []byte) *backend.FontChars {
 	}
 	// we only initialize the FontDict pointer,
 	// which will be filled later in `writeFonts`
-	g.fonts[font] = pdfFont{
+	g.fonts[key] = pdfFont{
 		FontChars: out,
 		FontDict:  &model.FontDict{},
+		font:      font,
 	}
 
 	origin := font.Origin()
@@ -235,7 +251,9 @@ func newFontFile(fontDesc backend.FontDescription, font pdfFont, content []byte)
 			fs.Length1 = len(content)
 		}
 	}
-	fs.Stream = model.Stream{Content: content}
+	// riki-wiki patch: upstream wrote the font program uncompressed. Length1
+	// above stays the uncompressed length, as the PDF spec requires.
+	fs.Stream = model.NewCompressedStream(content)
 	return fs
 }
 
@@ -402,7 +420,8 @@ func newFontFile(fontDesc backend.FontDescription, font pdfFont, content []byte)
 
 // post-process the font used
 func (c *Output) writeFonts() {
-	for bFont, font := range c.cache.fonts {
+	for _, font := range c.cache.fonts {
+		bFont := font.font
 		if len(font.Cmap) == 0 {
 			continue
 		}
@@ -416,7 +435,16 @@ func (c *Output) writeFonts() {
 		fs := newFontFile(bFont.Description(), font, content.content)
 
 		desc := font.newFontDescriptor(bFont, fs)
-		widths := cidWidths(font.Extents)
+		// riki-wiki patch: /W holds each glyph's advance width (see advanceWidth).
+		extents := font.Extents
+		if face := c.cache.advanceFace(bFont.Origin()); face != nil {
+			extents = make(map[backend.GID]backend.GlyphExtents, len(font.Extents))
+			for gid, ext := range font.Extents {
+				ext.Width = advanceWidth(face, gid)
+				extents[gid] = ext
+			}
+		}
+		widths := cidWidths(extents)
 
 		font.FontDict.Subtype = model.FontType0{
 			BaseFont: desc.FontName,
@@ -436,4 +464,36 @@ func (c *Output) writeFonts() {
 		cmap := pdfFonts.WriteAdobeIdentityUnicodeCMap(font.Cmap)
 		font.FontDict.ToUnicode = &model.UnicodeCMap{Stream: model.Stream{Content: cmap}}
 	}
+}
+
+// advanceFace returns the parsed font file at origin, parsing it once, or nil
+// when it cannot be parsed (the glyph widths then stay as upstream wrote them).
+//
+// riki-wiki patch, see advanceWidth.
+func (c cache) advanceFace(origin text.FontOrigin) *font.Face {
+	if face, ok := c.faces[origin]; ok {
+		return face
+	}
+	face, err := font.ParseTTF(bytes.NewReader(c.fontFiles[origin].content))
+	if err != nil {
+		face = nil
+	}
+	c.faces[origin] = face
+	return face
+}
+
+// advanceWidth returns the advance width of gid in thousandths of an em.
+//
+// riki-wiki patch: webrender's go-text drawer records each glyph's ink width
+// as backend.GlyphExtents.Width, scaled as if the font had 1024 units per em,
+// and upstream wrote that into the font's /W array, compensating in the TJ
+// adjustments so the glyphs still land in the right place. Text extractors and
+// viewers size each character from /W, so with Inter (2048 units per em) every
+// glyph looked about twice its width and the spaces between words disappeared
+// ("Plainbody..."), while JetBrains Mono (1000 units per em) gained spaces
+// between letters ("i n l i n e"). /W now holds the advance width from the
+// font's hmtx table, and DrawText shifts each adjustment by the same
+// difference, so the page looks exactly the same.
+func advanceWidth(face *font.Face, gid backend.GID) int {
+	return int(math.Round(float64(face.HorizontalAdvance(font.GID(gid))) * 1000 / float64(face.Upem())))
 }
